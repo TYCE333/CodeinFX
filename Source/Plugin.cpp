@@ -203,6 +203,74 @@ struct Processor : AudioProcessor
         return true;
     }
 
+    // Baja el tono sin cambiar la duracion (WSOLA + remuestreo)
+    bool renderDemon (double semis, float drive, float cutoff, float mix, float gainDb)
+    {
+        int first = 0, end = length;
+        auto quiet = [this] (int i) { return std::abs (rec.getSample (0, i)) < 0.01f && std::abs (rec.getSample (1, i)) < 0.01f; };
+        while (first < end && quiet (first)) ++first;
+        while (end > first && quiet (end - 1)) --end;
+        const int n = end - first, hop = (int) (sr * 0.02), size = hop * 2, search = (int) (sr * 0.01);
+        if (n < size) return false;
+
+        const double ratio = std::pow (2.0, semis / 12.0);
+        const int m = (int) (n * ratio);
+        AudioBuffer<float> st (2, m + size), res (2, n);
+        st.clear();
+        auto at = [&] (int c, int i) { return i < n ? rec.getSample (c, first + i) : 0.0f; };
+
+        int prev = 0;
+        for (int k = 0; k * hop < m; ++k)
+        {
+            int pos = (int) (k * hop / ratio);
+            if (k > 0)
+            {
+                const int target = pos;
+                float best = -1.0e30f;
+                for (int d = -search; d <= search; d += 2)
+                {
+                    if (target + d < 0) continue;
+                    float score = 0.0f;
+                    for (int i = 0; i < hop; i += 4) score += at (0, target + d + i) * at (0, prev + hop + i);
+                    if (score > best) { best = score; pos = target + d; }
+                }
+            }
+            prev = pos;
+            for (int i = 0; i < size; ++i)
+            {
+                const float w = k == 0 && i < hop ? 1.0f : 0.5f - 0.5f * std::cos (MathConstants<float>::twoPi * i / size);
+                for (int c = 0; c < 2; ++c) st.addSample (c, k * hop + i, at (c, pos + i) * w);
+            }
+        }
+
+        const float amount = 1.0f + drive * 12.0f;
+        for (int c = 0; c < 2; ++c)
+        {
+            auto* y = res.getWritePointer (c);
+            for (int i = 0; i < n; ++i)
+            {
+                const double read = i * ratio;
+                const int a = (int) read;
+                const float frac = (float) (read - a);
+                const float v = st.getSample (c, a) * (1.0f - frac) + st.getSample (c, a + 1) * frac;
+                y[i] = std::tanh (v * amount) / std::tanh (amount);
+            }
+            IIRFilter low;
+            low.setCoefficients (IIRCoefficients::makeLowPass (sr, jmin ((double) cutoff, sr * 0.45)));
+            low.processSamples (y, n);
+            for (int i = 0; i < n; ++i) y[i] = y[i] * mix + at (c, i) * (1.0f - mix);
+        }
+        const int fade = jmin (n / 2, (int) (sr * 0.005));
+        res.applyGainRamp (0, fade, 0.0f, 1.0f);
+        res.applyGainRamp (n - fade, fade, 1.0f, 0.0f);
+        res.applyGain (Decibels::decibelsToGain (gainDb));
+
+        const SpinLock::ScopedLockType sl (lock);
+        previewing = false;
+        out = std::move (res);
+        return true;
+    }
+
     void preview() { const SpinLock::ScopedLockType sl (lock); playPos = 0; previewing = out.getNumSamples() > 0; }
 
     // Se guarda en Documentos para que FL Studio no pierda el clip
@@ -252,6 +320,30 @@ struct DragButton : TextButton
     }
 };
 
+// 1 pulso = 1/4
+static String noteName (double beats)
+{
+    int num = roundToInt (beats * 8.0), den = 32;
+    while (num % 2 == 0 && den > 1) { num /= 2; den /= 2; }
+    return String (num) + "/" + String (den);
+}
+
+// La perilla solo se detiene en las figuras de la lista
+static void useNotes (Slider& k, std::vector<double> v, double start)
+{
+    const double top = (double) v.size() - 1.0;
+    auto nearest = [v] (double x) { size_t b = 0; for (size_t i = 1; i < v.size(); ++i) if (std::abs (v[i] - x) < std::abs (v[b] - x)) b = i; return b; };
+    NormalisableRange<double> range (v.front(), v.back(),
+        [v, top] (double, double, double t) { return v[(size_t) roundToInt (t * top)]; },
+        [nearest, top] (double, double, double x) { return nearest (x) / top; },
+        [v, nearest] (double, double, double x) { return v[nearest (x)]; });
+    k.textFromValueFunction = noteName;
+    k.valueFromTextFunction = [] (const String& t) { return t.getDoubleValue() * 4.0 / jmax (1.0, t.fromFirstOccurrenceOf ("/", false, false).getDoubleValue()); };
+    k.setNormalisableRange (range);
+    k.setValue (start, dontSendNotification);
+    k.updateText();
+}
+
 struct Editor : AudioProcessorEditor, Timer
 {
     Processor& proc;
@@ -267,6 +359,9 @@ struct Editor : AudioProcessorEditor, Timer
     TextButton tabStutter { "STUTTER" };
     Slider stKnobs[6];
     Label stNames[6];
+    TextButton tabDemon { "DEMON" };
+    Slider dmKnobs[5];
+    Label dmNames[5];
     int mode = 0;
     Slider stopKnobs[3];
     Label stopNames[3];
@@ -274,7 +369,7 @@ struct Editor : AudioProcessorEditor, Timer
 
     Editor (Processor& p) : AudioProcessorEditor (p), proc (p)
     {
-        const char* text[] = { "Pulsos", "Espacio", "Subida", "Corte graves", "Salida dB" };
+        const char* text[] = { "Tiempo", "Espacio", "Subida", "Corte graves", "Salida dB" };
         const double cfg[5][4] = { {1,8,1,2}, {0,1,0.01,0.85}, {0,3,0.1,1}, {40,800,1,180}, {-24,3,0.1,0} };
         for (int i = 0; i < 5; ++i)
         {
@@ -291,7 +386,7 @@ struct Editor : AudioProcessorEditor, Timer
             addAndMakeVisible (k);
             addAndMakeVisible (names[i]);
         }
-        const char* stopText[] = { "Pulsos", "Curva", "Salida dB" };
+        const char* stopText[] = { "Tiempo", "Curva", "Salida dB" };
         const double stopCfg[3][4] = { {0.5,4,0.5,1}, {0.3,3,0.1,1}, {-24,6,0.1,0} };
         for (int i = 0; i < 3; ++i)
         {
@@ -308,7 +403,7 @@ struct Editor : AudioProcessorEditor, Timer
             addChildComponent (k);
             addChildComponent (stopNames[i]);
         }
-        const char* throwText[] = { "Tiempo (pulsos)", "Repeticiones", "Filtro Hz", "Salida dB" };
+        const char* throwText[] = { "Tiempo", "Repeticiones", "Filtro Hz", "Salida dB" };
         const double throwCfg[4][4] = { {0.25,2,0.25,0.75}, {1,8,1,4}, {500,12000,10,4000}, {-24,6,0.1,0} };
         for (int i = 0; i < 4; ++i)
         {
@@ -345,7 +440,28 @@ struct Editor : AudioProcessorEditor, Timer
             addChildComponent (k);
             addChildComponent (stNames[i]);
         }
-        for (auto* b : { &tabReverse, &tabStop, &tabThrow, &tabStutter })
+        const char* dmText[] = { "Pitch", "Saturacion", "Brillo Hz", "Mezcla", "Salida dB" };
+        const double dmCfg[5][4] = { {-24,-3,1,-12}, {0,1,0.01,0.3}, {1000,16000,10,7000}, {0,1,0.01,1}, {-24,6,0.1,0} };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& k = dmKnobs[i];
+            k.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (Slider::TextBoxBelow, false, 70, 18);
+            k.setRange (dmCfg[i][0], dmCfg[i][1], dmCfg[i][2]);
+            k.setValue (dmCfg[i][3]);
+            k.setColour (Slider::rotarySliderFillColourId, Colour (0xffd4149c));
+            k.setColour (Slider::thumbColourId, Colours::white);
+            k.onDragEnd = [this] { update(); };   // recalcula al soltar
+            dmNames[i].setText (dmText[i], dontSendNotification);
+            dmNames[i].setJustificationType (Justification::centred);
+            addChildComponent (k);
+            addChildComponent (dmNames[i]);
+        }
+        useNotes (knobs[0], { 1, 2, 4, 8 }, 2);
+        useNotes (stopKnobs[0], { 0.5, 1, 2, 4 }, 1);
+        useNotes (throwKnobs[0], { 0.25, 0.5, 0.75, 1, 2 }, 0.75);
+        useNotes (stKnobs[0], { 0.125, 0.25, 0.5, 1 }, 0.25);
+        for (auto* b : { &tabReverse, &tabStop, &tabThrow, &tabStutter, &tabDemon })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff222222));
             b->setColour (TextButton::buttonOnColourId, Colour (0xffd4149c));
@@ -356,6 +472,7 @@ struct Editor : AudioProcessorEditor, Timer
         tabStop.onClick = [this] { setMode (1); };
         tabThrow.onClick = [this] { setMode (2); };
         tabStutter.onClick = [this] { setMode (3); };
+        tabDemon.onClick = [this] { setMode (4); };
         for (auto* b : { (TextButton*) &capture, &listen, (TextButton*) &drag })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff6d0f52));
@@ -380,7 +497,7 @@ struct Editor : AudioProcessorEditor, Timer
     {
         mode = m;
         proc.previewing = false;
-        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : m == 2 ? "throw" : "stutter";
+        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : m == 2 ? "throw" : m == 3 ? "stutter" : "demon";
         tabReverse.setToggleState (m == 0, dontSendNotification);
         tabStop.setToggleState (m == 1, dontSendNotification);
         tabThrow.setToggleState (m == 2, dontSendNotification);
@@ -388,6 +505,8 @@ struct Editor : AudioProcessorEditor, Timer
         for (int i = 0; i < 3; ++i) { stopKnobs[i].setVisible (m == 1); stopNames[i].setVisible (m == 1); }
         for (int i = 0; i < 4; ++i) { throwKnobs[i].setVisible (m == 2); throwNames[i].setVisible (m == 2); }
         pingPong.setVisible (m == 2);
+        tabDemon.setToggleState (m == 4, dontSendNotification);
+        for (int i = 0; i < 5; ++i) { dmKnobs[i].setVisible (m == 4); dmNames[i].setVisible (m == 4); }
         tabStutter.setToggleState (m == 3, dontSendNotification);
         for (int i = 0; i < 6; ++i) { stKnobs[i].setVisible (m == 3); stNames[i].setVisible (m == 3); }
         update();
@@ -396,7 +515,9 @@ struct Editor : AudioProcessorEditor, Timer
     void update()
     {
         if (proc.capturing) return;
-        const bool ok = mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
+        const bool ok = mode == 4 ? proc.renderDemon (dmKnobs[0].getValue(), (float) dmKnobs[1].getValue(), (float) dmKnobs[2].getValue(),
+                                                      (float) dmKnobs[3].getValue(), (float) dmKnobs[4].getValue())
+                      : mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
                                                         (float) stKnobs[3].getValue(), (float) stKnobs[4].getValue(), (float) stKnobs[5].getValue())
                       : mode == 2 ? proc.renderThrow (throwKnobs[0].getValue(), (int) throwKnobs[1].getValue(), (float) throwKnobs[2].getValue(),
                                                       pingPong.getToggleState(), (float) throwKnobs[3].getValue())
@@ -412,7 +533,8 @@ struct Editor : AudioProcessorEditor, Timer
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
         status = proc.capturing ? String ("Capturando " + secs + " s")
-               : drag.isEnabled() ? String (mode == 3 ? "Listo: el clip termina donde empieza la palabra"
+               : drag.isEnabled() ? String (mode == 4 ? "Listo: el clip reemplaza la palabra, desde donde empieza"
+                                        : mode == 3 ? "Listo: el clip termina donde empieza la palabra"
                                         : mode == 2 ? "Listo: el clip empieza donde empieza la palabra"
                                         : mode == 1 ? "Listo: el clip reemplaza el final de la frase"
                                                  : "Listo: el clip debe terminar donde empieza la voz")
@@ -431,14 +553,20 @@ struct Editor : AudioProcessorEditor, Timer
 
     void resized() override
     {
-        tabReverse.setBounds (20, 265, 134, 30);
-        tabStop.setBounds (162, 265, 134, 30);
-        tabThrow.setBounds (304, 265, 134, 30);
-        tabStutter.setBounds (446, 265, 134, 30);
+        tabReverse.setBounds (20, 265, 108, 30);
+        tabStop.setBounds (133, 265, 108, 30);
+        tabThrow.setBounds (246, 265, 108, 30);
+        tabStutter.setBounds (359, 265, 108, 30);
         for (int i = 0; i < 6; ++i)
         {
             stNames[i].setBounds (15 + i * 95, 370, 95, 20);
             stKnobs[i].setBounds (15 + i * 95, 395, 95, 115);
+        }
+        tabDemon.setBounds (472, 265, 108, 30);
+        for (int i = 0; i < 5; ++i)
+        {
+            dmNames[i].setBounds (20 + i * 112, 370, 112, 20);
+            dmKnobs[i].setBounds (20 + i * 112, 395, 112, 115);
         }
         pingPong.setBounds (250, 512, 110, 24);
         for (int i = 0; i < 4; ++i)
