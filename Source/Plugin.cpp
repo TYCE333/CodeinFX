@@ -169,6 +169,40 @@ struct Processor : AudioProcessor
         return true;
     }
 
+    // Repite el primer trozo de la palabra; dura beats * reps
+    bool renderStutter (double beats, int reps, float gate, float rise, float semis, float gainDb)
+    {
+        int first = 0;
+        const int len = length;
+        while (first < len && std::abs (rec.getSample (0, first)) < 0.01f
+                           && std::abs (rec.getSample (1, first)) < 0.01f) ++first;
+        const int slot = (int) (beats * 60.0 / bpm * sr), avail = len - first;
+        if (avail < 2 || slot < 2) return false;
+
+        AudioBuffer<float> res (2, slot * reps);
+        res.clear();
+        const int on = (int) (slot * gate), fade = jmax (1, jmin (on / 2, (int) (sr * 0.004)));
+        for (int r = 0; r < reps; ++r)
+        {
+            const double speed = std::pow (2.0, semis * r / 12.0);   // sube o baja en cada golpe
+            const float level = 1.0f - rise * (1.0f - (float) (r + 1) / reps);
+            for (int i = 0; i < on; ++i)
+            {
+                const int pos = (int) (i * speed);
+                if (pos >= avail) break;
+                const float env = jmin (1.0f, (float) i / fade, (float) (on - i) / fade);
+                for (int c = 0; c < 2; ++c)
+                    res.setSample (c, r * slot + i, rec.getSample (c, first + pos) * env * level);
+            }
+        }
+        res.applyGain (Decibels::decibelsToGain (gainDb));
+
+        const SpinLock::ScopedLockType sl (lock);
+        previewing = false;
+        out = std::move (res);
+        return true;
+    }
+
     void preview() { const SpinLock::ScopedLockType sl (lock); playPos = 0; previewing = out.getNumSamples() > 0; }
 
     // Se guarda en Documentos para que FL Studio no pierda el clip
@@ -230,6 +264,9 @@ struct Editor : AudioProcessorEditor, Timer
     Slider throwKnobs[4];
     Label throwNames[4];
     ToggleButton pingPong { "Ping-pong" };
+    TextButton tabStutter { "STUTTER" };
+    Slider stKnobs[6];
+    Label stNames[6];
     int mode = 0;
     Slider stopKnobs[3];
     Label stopNames[3];
@@ -291,7 +328,24 @@ struct Editor : AudioProcessorEditor, Timer
         pingPong.setToggleState (true, dontSendNotification);
         pingPong.onClick = [this] { update(); };
         addChildComponent (pingPong);
-        for (auto* b : { &tabReverse, &tabStop, &tabThrow })
+        const char* stText[] = { "Tiempo", "Repeticiones", "Gate", "Subida", "Pitch", "Salida dB" };
+        const double stCfg[6][4] = { {0.125,1,0.125,0.25}, {2,16,1,4}, {0.2,1,0.01,0.8}, {0,1,0.01,0.3}, {-2,2,0.5,0}, {-24,6,0.1,0} };
+        for (int i = 0; i < 6; ++i)
+        {
+            auto& k = stKnobs[i];
+            k.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (Slider::TextBoxBelow, false, 60, 18);
+            k.setRange (stCfg[i][0], stCfg[i][1], stCfg[i][2]);
+            k.setValue (stCfg[i][3]);
+            k.setColour (Slider::rotarySliderFillColourId, Colour (0xffd4149c));
+            k.setColour (Slider::thumbColourId, Colours::white);
+            k.onValueChange = [this] { update(); };
+            stNames[i].setText (stText[i], dontSendNotification);
+            stNames[i].setJustificationType (Justification::centred);
+            addChildComponent (k);
+            addChildComponent (stNames[i]);
+        }
+        for (auto* b : { &tabReverse, &tabStop, &tabThrow, &tabStutter })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff222222));
             b->setColour (TextButton::buttonOnColourId, Colour (0xffd4149c));
@@ -301,6 +355,7 @@ struct Editor : AudioProcessorEditor, Timer
         tabReverse.onClick = [this] { setMode (0); };
         tabStop.onClick = [this] { setMode (1); };
         tabThrow.onClick = [this] { setMode (2); };
+        tabStutter.onClick = [this] { setMode (3); };
         for (auto* b : { (TextButton*) &capture, &listen, (TextButton*) &drag })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff6d0f52));
@@ -325,7 +380,7 @@ struct Editor : AudioProcessorEditor, Timer
     {
         mode = m;
         proc.previewing = false;
-        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : "throw";
+        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : m == 2 ? "throw" : "stutter";
         tabReverse.setToggleState (m == 0, dontSendNotification);
         tabStop.setToggleState (m == 1, dontSendNotification);
         tabThrow.setToggleState (m == 2, dontSendNotification);
@@ -333,13 +388,17 @@ struct Editor : AudioProcessorEditor, Timer
         for (int i = 0; i < 3; ++i) { stopKnobs[i].setVisible (m == 1); stopNames[i].setVisible (m == 1); }
         for (int i = 0; i < 4; ++i) { throwKnobs[i].setVisible (m == 2); throwNames[i].setVisible (m == 2); }
         pingPong.setVisible (m == 2);
+        tabStutter.setToggleState (m == 3, dontSendNotification);
+        for (int i = 0; i < 6; ++i) { stKnobs[i].setVisible (m == 3); stNames[i].setVisible (m == 3); }
         update();
     }
 
     void update()
     {
         if (proc.capturing) return;
-        const bool ok = mode == 2 ? proc.renderThrow (throwKnobs[0].getValue(), (int) throwKnobs[1].getValue(), (float) throwKnobs[2].getValue(),
+        const bool ok = mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
+                                                        (float) stKnobs[3].getValue(), (float) stKnobs[4].getValue(), (float) stKnobs[5].getValue())
+                      : mode == 2 ? proc.renderThrow (throwKnobs[0].getValue(), (int) throwKnobs[1].getValue(), (float) throwKnobs[2].getValue(),
                                                       pingPong.getToggleState(), (float) throwKnobs[3].getValue())
                       : mode == 1 ? proc.renderStop (stopKnobs[0].getValue(), (float) stopKnobs[1].getValue(), (float) stopKnobs[2].getValue())
                                  : proc.render (knobs[0].getValue(), (float) knobs[1].getValue(), (float) knobs[2].getValue(),
@@ -353,7 +412,8 @@ struct Editor : AudioProcessorEditor, Timer
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
         status = proc.capturing ? String ("Capturando " + secs + " s")
-               : drag.isEnabled() ? String (mode == 2 ? "Listo: el clip empieza donde empieza la palabra"
+               : drag.isEnabled() ? String (mode == 3 ? "Listo: el clip termina donde empieza la palabra"
+                                        : mode == 2 ? "Listo: el clip empieza donde empieza la palabra"
                                         : mode == 1 ? "Listo: el clip reemplaza el final de la frase"
                                                  : "Listo: el clip debe terminar donde empieza la voz")
                                   : "Pulsa CAPTURAR y reproduce la frase";
@@ -371,9 +431,15 @@ struct Editor : AudioProcessorEditor, Timer
 
     void resized() override
     {
-        tabReverse.setBounds (20, 265, 180, 30);
-        tabStop.setBounds (210, 265, 180, 30);
-        tabThrow.setBounds (400, 265, 180, 30);
+        tabReverse.setBounds (20, 265, 134, 30);
+        tabStop.setBounds (162, 265, 134, 30);
+        tabThrow.setBounds (304, 265, 134, 30);
+        tabStutter.setBounds (446, 265, 134, 30);
+        for (int i = 0; i < 6; ++i)
+        {
+            stNames[i].setBounds (15 + i * 95, 370, 95, 20);
+            stKnobs[i].setBounds (15 + i * 95, 395, 95, 115);
+        }
         pingPong.setBounds (250, 512, 110, 24);
         for (int i = 0; i < 4; ++i)
         {
