@@ -130,6 +130,45 @@ struct Processor : AudioProcessor
         return true;
     }
 
+    // Solo ecos: el clip empieza donde empieza la palabra
+    bool renderThrow (double beats, int reps, float cutoff, bool pingPong, float gainDb)
+    {
+        int first = 0, end = length;
+        auto quiet = [this] (int i) { return std::abs (rec.getSample (0, i)) < 0.01f && std::abs (rec.getSample (1, i)) < 0.01f; };
+        while (first < end && quiet (first)) ++first;
+        while (end > first && quiet (end - 1)) --end;
+        const int n = end - first, d = (int) (beats * 60.0 / bpm * sr);
+        if (n < 2) return false;
+
+        AudioBuffer<float> word (2, n), res (2, d * reps + n);
+        res.clear();
+        for (int c = 0; c < 2; ++c) word.copyFrom (c, 0, rec, c, first, n);
+        const int fade = jmin (n / 2, (int) (sr * 0.005));
+        word.applyGainRamp (0, fade, 0.0f, 1.0f);
+        word.applyGainRamp (n - fade, fade, 1.0f, 0.0f);
+
+        float gain = 0.8f;
+        for (int r = 1; r <= reps; ++r, gain *= 0.65f)
+        {
+            for (int c = 0; c < 2; ++c)
+            {
+                IIRFilter low, high;   // cada eco sale mas oscuro
+                low.setCoefficients (IIRCoefficients::makeLowPass (sr, jmin ((double) cutoff, sr * 0.45)));
+                high.setCoefficients (IIRCoefficients::makeHighPass (sr, 200.0));
+                low.processSamples (word.getWritePointer (c), n);
+                high.processSamples (word.getWritePointer (c), n);
+                const float pan = pingPong && c != (r - 1) % 2 ? 0.15f : 1.0f;
+                res.addFrom (c, d * r, word, c, 0, n, gain * pan);
+            }
+        }
+        res.applyGain (Decibels::decibelsToGain (gainDb));
+
+        const SpinLock::ScopedLockType sl (lock);
+        previewing = false;
+        out = std::move (res);
+        return true;
+    }
+
     void preview() { const SpinLock::ScopedLockType sl (lock); playPos = 0; previewing = out.getNumSamples() > 0; }
 
     // Se guarda en Documentos para que FL Studio no pierda el clip
@@ -187,10 +226,13 @@ struct Editor : AudioProcessorEditor, Timer
     DragButton drag;
     Slider knobs[5];
     Label names[5];
-    TextButton tabReverse { "REVERSE" }, tabStop { "TAPE STOP" };
+    TextButton tabReverse { "REVERSE" }, tabStop { "TAPE STOP" }, tabThrow { "THROW" };
+    Slider throwKnobs[4];
+    Label throwNames[4];
+    ToggleButton pingPong { "Ping-pong" };
+    int mode = 0;
     Slider stopKnobs[3];
     Label stopNames[3];
-    bool stopMode = false;
     String status = "Pulsa CAPTURAR y reproduce la frase";
 
     Editor (Processor& p) : AudioProcessorEditor (p), proc (p)
@@ -229,15 +271,36 @@ struct Editor : AudioProcessorEditor, Timer
             addChildComponent (k);
             addChildComponent (stopNames[i]);
         }
-        for (auto* b : { &tabReverse, &tabStop })
+        const char* throwText[] = { "Tiempo (pulsos)", "Repeticiones", "Filtro Hz", "Salida dB" };
+        const double throwCfg[4][4] = { {0.25,2,0.25,0.75}, {1,8,1,4}, {500,12000,10,4000}, {-24,6,0.1,0} };
+        for (int i = 0; i < 4; ++i)
+        {
+            auto& k = throwKnobs[i];
+            k.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (Slider::TextBoxBelow, false, 70, 18);
+            k.setRange (throwCfg[i][0], throwCfg[i][1], throwCfg[i][2]);
+            k.setValue (throwCfg[i][3]);
+            k.setColour (Slider::rotarySliderFillColourId, Colour (0xffd4149c));
+            k.setColour (Slider::thumbColourId, Colours::white);
+            k.onValueChange = [this] { update(); };
+            throwNames[i].setText (throwText[i], dontSendNotification);
+            throwNames[i].setJustificationType (Justification::centred);
+            addChildComponent (k);
+            addChildComponent (throwNames[i]);
+        }
+        pingPong.setToggleState (true, dontSendNotification);
+        pingPong.onClick = [this] { update(); };
+        addChildComponent (pingPong);
+        for (auto* b : { &tabReverse, &tabStop, &tabThrow })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff222222));
             b->setColour (TextButton::buttonOnColourId, Colour (0xffd4149c));
             addAndMakeVisible (b);
         }
         tabReverse.setToggleState (true, dontSendNotification);
-        tabReverse.onClick = [this] { setMode (false); };
-        tabStop.onClick = [this] { setMode (true); };
+        tabReverse.onClick = [this] { setMode (0); };
+        tabStop.onClick = [this] { setMode (1); };
+        tabThrow.onClick = [this] { setMode (2); };
         for (auto* b : { (TextButton*) &capture, &listen, (TextButton*) &drag })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff6d0f52));
@@ -258,22 +321,27 @@ struct Editor : AudioProcessorEditor, Timer
         startTimerHz (10);
     }
 
-    void setMode (bool stop)
+    void setMode (int m)
     {
-        stopMode = stop;
+        mode = m;
         proc.previewing = false;
-        proc.kind = stop ? "tapestop" : "reverse";
-        tabReverse.setToggleState (! stop, dontSendNotification);
-        tabStop.setToggleState (stop, dontSendNotification);
-        for (int i = 0; i < 5; ++i) { knobs[i].setVisible (! stop); names[i].setVisible (! stop); }
-        for (int i = 0; i < 3; ++i) { stopKnobs[i].setVisible (stop); stopNames[i].setVisible (stop); }
+        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : "throw";
+        tabReverse.setToggleState (m == 0, dontSendNotification);
+        tabStop.setToggleState (m == 1, dontSendNotification);
+        tabThrow.setToggleState (m == 2, dontSendNotification);
+        for (int i = 0; i < 5; ++i) { knobs[i].setVisible (m == 0); names[i].setVisible (m == 0); }
+        for (int i = 0; i < 3; ++i) { stopKnobs[i].setVisible (m == 1); stopNames[i].setVisible (m == 1); }
+        for (int i = 0; i < 4; ++i) { throwKnobs[i].setVisible (m == 2); throwNames[i].setVisible (m == 2); }
+        pingPong.setVisible (m == 2);
         update();
     }
 
     void update()
     {
         if (proc.capturing) return;
-        const bool ok = stopMode ? proc.renderStop (stopKnobs[0].getValue(), (float) stopKnobs[1].getValue(), (float) stopKnobs[2].getValue())
+        const bool ok = mode == 2 ? proc.renderThrow (throwKnobs[0].getValue(), (int) throwKnobs[1].getValue(), (float) throwKnobs[2].getValue(),
+                                                      pingPong.getToggleState(), (float) throwKnobs[3].getValue())
+                      : mode == 1 ? proc.renderStop (stopKnobs[0].getValue(), (float) stopKnobs[1].getValue(), (float) stopKnobs[2].getValue())
                                  : proc.render (knobs[0].getValue(), (float) knobs[1].getValue(), (float) knobs[2].getValue(),
                                      (float) knobs[3].getValue(), (float) knobs[4].getValue());
         listen.setEnabled (ok);
@@ -285,7 +353,8 @@ struct Editor : AudioProcessorEditor, Timer
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
         status = proc.capturing ? String ("Capturando " + secs + " s")
-               : drag.isEnabled() ? String (stopMode ? "Listo: el clip reemplaza el final de la frase"
+               : drag.isEnabled() ? String (mode == 2 ? "Listo: el clip empieza donde empieza la palabra"
+                                        : mode == 1 ? "Listo: el clip reemplaza el final de la frase"
                                                  : "Listo: el clip debe terminar donde empieza la voz")
                                   : "Pulsa CAPTURAR y reproduce la frase";
         repaint();
@@ -302,8 +371,15 @@ struct Editor : AudioProcessorEditor, Timer
 
     void resized() override
     {
-        tabReverse.setBounds (20, 265, 275, 30);
-        tabStop.setBounds (305, 265, 275, 30);
+        tabReverse.setBounds (20, 265, 180, 30);
+        tabStop.setBounds (210, 265, 180, 30);
+        tabThrow.setBounds (400, 265, 180, 30);
+        pingPong.setBounds (250, 512, 110, 24);
+        for (int i = 0; i < 4; ++i)
+        {
+            throwNames[i].setBounds (40 + i * 130, 370, 130, 20);
+            throwKnobs[i].setBounds (40 + i * 130, 395, 130, 115);
+        }
         capture.setBounds (20, 310, 170, 40);
         listen.setBounds (200, 310, 170, 40);
         drag.setBounds (380, 310, 200, 40);
