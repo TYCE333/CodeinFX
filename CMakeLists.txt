@@ -6,7 +6,7 @@ FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.
 FetchContent_MakeAvailable(JUCE)
 juce_add_plugin(CodeinFX COMPANY_NAME "Codein Music" PLUGIN_MANUFACTURER_CODE Codn
   PLUGIN_CODE Cdfx FORMATS VST3 PRODUCT_NAME "Codein FX")
-juce_add_binary_data(Assets SOURCES Resources/logo.png)
+juce_add_binary_data(Assets SOURCES Resources/art.jpg Resources/foot.jpg)
 target_sources(CodeinFX PRIVATE Source/Plugin.cpp)
 target_compile_definitions(CodeinFX PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(CodeinFX PRIVATE Assets juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags)
