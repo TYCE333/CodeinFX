@@ -11,6 +11,7 @@ struct Processor : AudioProcessor
     std::atomic<double> bpm { 120.0 };
     double sr = 44100.0;
     int playPos = 0;
+    String kind = "reverse";
 
     Processor() : AudioProcessor (BusesProperties().withInput ("In", AudioChannelSet::stereo())
                                                    .withOutput ("Out", AudioChannelSet::stereo())) {}
@@ -100,6 +101,35 @@ struct Processor : AudioProcessor
         return true;
     }
 
+    // Frena el final de la frase; el clip dura exactamente "beats"
+    bool renderStop (double beats, float curve, float gainDb)
+    {
+        int end = length;
+        while (end > 0 && std::abs (rec.getSample (0, end - 1)) < 0.01f
+                       && std::abs (rec.getSample (1, end - 1)) < 0.01f) --end;
+        const int n = jmin (end, (int) (beats * 60.0 / bpm * sr));
+        if (n < 2) return false;
+
+        AudioBuffer<float> res (2, n);
+        double read = end - n;
+        for (int i = 0; i < n; ++i)
+        {
+            const int a = jmin ((int) read, end - 1), b = jmin (a + 1, end - 1);
+            const float frac = (float) (read - (int) read);
+            for (int c = 0; c < 2; ++c)
+                res.setSample (c, i, rec.getSample (c, a) * (1.0f - frac) + rec.getSample (c, b) * frac);
+            read += std::pow (1.0 - (double) i / n, (double) curve);   // velocidad de la cinta
+        }
+        const int fade = jmin (n, (int) (sr * 0.02));
+        res.applyGainRamp (n - fade, fade, 1.0f, 0.0f);
+        res.applyGain (Decibels::decibelsToGain (gainDb));
+
+        const SpinLock::ScopedLockType sl (lock);
+        previewing = false;
+        out = std::move (res);
+        return true;
+    }
+
     void preview() { const SpinLock::ScopedLockType sl (lock); playPos = 0; previewing = out.getNumSamples() > 0; }
 
     // Se guarda en Documentos para que FL Studio no pierda el clip
@@ -107,7 +137,7 @@ struct Processor : AudioProcessor
     {
         auto dir = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("Codein FX");
         dir.createDirectory();
-        auto file = dir.getNonexistentChildFile ("reverse_" + Time::getCurrentTime().formatted ("%Y%m%d_%H%M%S"), ".wav");
+        auto file = dir.getNonexistentChildFile (kind + "_" + Time::getCurrentTime().formatted ("%Y%m%d_%H%M%S"), ".wav");
         auto stream = file.createOutputStream();
         if (stream == nullptr) return {};
         std::unique_ptr<AudioFormatWriter> w (WavAudioFormat().createWriterFor (stream.get(), sr, 2, 24, {}, 0));
@@ -157,6 +187,10 @@ struct Editor : AudioProcessorEditor, Timer
     DragButton drag;
     Slider knobs[5];
     Label names[5];
+    TextButton tabReverse { "REVERSE" }, tabStop { "TAPE STOP" };
+    Slider stopKnobs[3];
+    Label stopNames[3];
+    bool stopMode = false;
     String status = "Pulsa CAPTURAR y reproduce la frase";
 
     Editor (Processor& p) : AudioProcessorEditor (p), proc (p)
@@ -178,6 +212,32 @@ struct Editor : AudioProcessorEditor, Timer
             addAndMakeVisible (k);
             addAndMakeVisible (names[i]);
         }
+        const char* stopText[] = { "Pulsos", "Curva", "Salida dB" };
+        const double stopCfg[3][4] = { {0.5,4,0.5,1}, {0.3,3,0.1,1}, {-24,6,0.1,0} };
+        for (int i = 0; i < 3; ++i)
+        {
+            auto& k = stopKnobs[i];
+            k.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (Slider::TextBoxBelow, false, 70, 18);
+            k.setRange (stopCfg[i][0], stopCfg[i][1], stopCfg[i][2]);
+            k.setValue (stopCfg[i][3]);
+            k.setColour (Slider::rotarySliderFillColourId, Colour (0xffd4149c));
+            k.setColour (Slider::thumbColourId, Colours::white);
+            k.onValueChange = [this] { update(); };
+            stopNames[i].setText (stopText[i], dontSendNotification);
+            stopNames[i].setJustificationType (Justification::centred);
+            addChildComponent (k);
+            addChildComponent (stopNames[i]);
+        }
+        for (auto* b : { &tabReverse, &tabStop })
+        {
+            b->setColour (TextButton::buttonColourId, Colour (0xff222222));
+            b->setColour (TextButton::buttonOnColourId, Colour (0xffd4149c));
+            addAndMakeVisible (b);
+        }
+        tabReverse.setToggleState (true, dontSendNotification);
+        tabReverse.onClick = [this] { setMode (false); };
+        tabStop.onClick = [this] { setMode (true); };
         for (auto* b : { (TextButton*) &capture, &listen, (TextButton*) &drag })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff6d0f52));
@@ -193,15 +253,28 @@ struct Editor : AudioProcessorEditor, Timer
         drag.getFile = [this] { return proc.exportWav(); };
         listen.setEnabled (false);
         drag.setEnabled (false);
-        setSize (600, 500);
+        setSize (600, 540);
         update();
         startTimerHz (10);
+    }
+
+    void setMode (bool stop)
+    {
+        stopMode = stop;
+        proc.previewing = false;
+        proc.kind = stop ? "tapestop" : "reverse";
+        tabReverse.setToggleState (! stop, dontSendNotification);
+        tabStop.setToggleState (stop, dontSendNotification);
+        for (int i = 0; i < 5; ++i) { knobs[i].setVisible (! stop); names[i].setVisible (! stop); }
+        for (int i = 0; i < 3; ++i) { stopKnobs[i].setVisible (stop); stopNames[i].setVisible (stop); }
+        update();
     }
 
     void update()
     {
         if (proc.capturing) return;
-        const bool ok = proc.render (knobs[0].getValue(), (float) knobs[1].getValue(), (float) knobs[2].getValue(),
+        const bool ok = stopMode ? proc.renderStop (stopKnobs[0].getValue(), (float) stopKnobs[1].getValue(), (float) stopKnobs[2].getValue())
+                                 : proc.render (knobs[0].getValue(), (float) knobs[1].getValue(), (float) knobs[2].getValue(),
                                      (float) knobs[3].getValue(), (float) knobs[4].getValue());
         listen.setEnabled (ok);
         drag.setEnabled (ok);
@@ -211,8 +284,9 @@ struct Editor : AudioProcessorEditor, Timer
     {
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
-        status = proc.capturing ? "Capturando " + secs + " s"
-               : drag.isEnabled() ? "Listo: el clip debe terminar donde empieza la voz"
+        status = proc.capturing ? String ("Capturando " + secs + " s")
+               : drag.isEnabled() ? String (stopMode ? "Listo: el clip reemplaza el final de la frase"
+                                                 : "Listo: el clip debe terminar donde empieza la voz")
                                   : "Pulsa CAPTURAR y reproduce la frase";
         repaint();
     }
@@ -228,13 +302,20 @@ struct Editor : AudioProcessorEditor, Timer
 
     void resized() override
     {
-        capture.setBounds (20, 265, 170, 40);
-        listen.setBounds (200, 265, 170, 40);
-        drag.setBounds (380, 265, 200, 40);
+        tabReverse.setBounds (20, 265, 275, 30);
+        tabStop.setBounds (305, 265, 275, 30);
+        capture.setBounds (20, 310, 170, 40);
+        listen.setBounds (200, 310, 170, 40);
+        drag.setBounds (380, 310, 200, 40);
         for (int i = 0; i < 5; ++i)
         {
-            names[i].setBounds (20 + i * 112, 325, 112, 20);
-            knobs[i].setBounds (20 + i * 112, 350, 112, 120);
+            names[i].setBounds (20 + i * 112, 370, 112, 20);
+            knobs[i].setBounds (20 + i * 112, 395, 112, 120);
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            stopNames[i].setBounds (80 + i * 160, 370, 120, 20);
+            stopKnobs[i].setBounds (80 + i * 160, 395, 120, 120);
         }
     }
 };
