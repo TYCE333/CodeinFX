@@ -695,7 +695,7 @@ struct Editor : AudioProcessorEditor, Timer
         capture.setBounds (20, 355, 225, 48);
         listen.setBounds (265, 355, 225, 48);
         drag.setBounds (510, 355, 230, 48);
-        auto row = [] (Slider* k, Label* n, int count)
+        auto row = [] (Knob* k, Label* n, int count)
         {
             const int w = 732 / jmax (count, 5), x0 = (760 - w * count) / 2;
             for (int i = 0; i < count; ++i)
