@@ -433,6 +433,7 @@ struct Editor : AudioProcessorEditor, Timer
     TextButton tabStutter { "STUTTER" };
     Slider stKnobs[6];
     Label stNames[6];
+    ToggleButton stPing { "Ping-pong" };
     int mode = 0;
     Slider stopKnobs[3];
     Label stopNames[3];
