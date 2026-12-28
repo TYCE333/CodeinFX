@@ -215,81 +215,6 @@ struct Processor : AudioProcessor
         return true;
     }
 
-    // Baja el tono sin cambiar la duracion (WSOLA + remuestreo)
-    bool renderDemon (double semis, float drive, float cutoff, float mix, float gainDb)
-    {
-        int first = 0, end = length;
-        auto quiet = [this] (int i) { return std::abs (rec.getSample (0, i)) < 0.01f && std::abs (rec.getSample (1, i)) < 0.01f; };
-        while (first < end && quiet (first)) ++first;
-        while (end > first && quiet (end - 1)) --end;
-        const int n = end - first, hop = (int) (sr * 0.02), size = hop * 2, search = (int) (sr * 0.01);
-        if (n < size) return false;
-
-        const double ratio = std::pow (2.0, semis / 12.0);
-        const int m = (int) (n * ratio);
-        AudioBuffer<float> st (2, m + size), res (2, n);
-        st.clear();
-        auto at = [&] (int c, int i) { return i < n ? rec.getSample (c, first + i) : 0.0f; };
-
-        int prev = 0;
-        for (int k = 0; k * hop < m; ++k)
-        {
-            int pos = (int) (k * hop / ratio);
-            if (k > 0)
-            {
-                const int target = pos;
-                float best = -1.0e30f;
-                for (int d = -search; d <= search; d += 2)
-                {
-                    if (target + d < 0) continue;
-                    float score = 0.0f;
-                    for (int i = 0; i < hop; i += 4) score += at (0, target + d + i) * at (0, prev + hop + i);
-                    if (score > best) { best = score; pos = target + d; }
-                }
-            }
-            prev = pos;
-            for (int i = 0; i < size; ++i)
-            {
-                const float w = k == 0 && i < hop ? 1.0f : 0.5f - 0.5f * std::cos (MathConstants<float>::twoPi * i / size);
-                for (int c = 0; c < 2; ++c) st.addSample (c, k * hop + i, at (c, pos + i) * w);
-            }
-        }
-
-        const float amount = 1.0f + drive * 4.0f;
-        for (int c = 0; c < 2; ++c)
-        {
-            auto* y = res.getWritePointer (c);
-            for (int i = 0; i < n; ++i)
-            {
-                const double read = i * ratio;
-                const int a = (int) read;
-                const float frac = (float) (read - a);
-                const float v = st.getSample (c, a) * (1.0f - frac) + st.getSample (c, a + 1) * frac;
-                y[i] = std::tanh (v * amount) / std::tanh (amount);
-            }
-            IIRFilter low;
-            low.setCoefficients (IIRCoefficients::makeLowPass (sr, jmin ((double) cutoff, sr * 0.45)));
-            low.processSamples (y, n);
-            IIRFilter rumble1, rumble2, air;
-            rumble1.setCoefficients (IIRCoefficients::makeHighPass (sr, 120.0));
-            rumble2.setCoefficients (IIRCoefficients::makeHighPass (sr, 120.0));
-            air.setCoefficients (IIRCoefficients::makeHighPass (sr, 3500.0));
-            rumble1.processSamples (y, n);
-            rumble2.processSamples (y, n);
-            for (int i = 0; i < n; ++i)   // las consonantes de la voz original mantienen la diccion
-                y[i] = y[i] * mix + at (c, i) * (1.0f - mix) + air.processSingleSampleRaw (at (c, i)) * 0.5f * mix;
-        }
-        const int fade = jmin (n / 2, (int) (sr * 0.005));
-        res.applyGainRamp (0, fade, 0.0f, 1.0f);
-        res.applyGainRamp (n - fade, fade, 1.0f, 0.0f);
-        res.applyGain (Decibels::decibelsToGain (gainDb));
-
-        const SpinLock::ScopedLockType sl (lock);
-        previewing = false;
-        out = std::move (res);
-        return true;
-    }
-
     void preview() { const SpinLock::ScopedLockType sl (lock); playPos = 0; previewing = out.getNumSamples() > 0; }
 
     // Se guarda en Documentos para que FL Studio no pierda el clip
@@ -397,6 +322,23 @@ struct Liquid : LookAndFeel_V4
             liquid.closeSubPath();
             g.setGradientFill (ColourGradient (neon.withAlpha (0.9f), cx, level, deep, cx, cy + r, false));
             g.fillPath (liquid);
+            for (int i = 0; i < 9; ++i)   // burbujas que suben
+            {
+                const float ph = std::fmod (t * (0.22f + 0.04f * (i % 4)) + i * 0.137f, 1.0f);
+                const float bs = 2.5f + (i % 3) * 2.0f + wave * 2.0f;
+                const float bx = cx + std::sin (i * 2.4f) * r * 0.65f + std::sin (t * 2.0f + i) * 2.5f;
+                const float by = cy + r - ph * (cy + r - level);
+                if (by > level + bs)
+                {
+                    g.setColour (Colour (0xffff9af5).withAlpha (0.35f));
+                    g.fillEllipse (bx, by, bs, bs);
+                    g.setColour (Colours::white.withAlpha (0.85f));
+                    g.drawEllipse (bx, by, bs, bs, 0.8f);
+                    g.fillEllipse (bx + bs * 0.2f, by + bs * 0.2f, bs * 0.25f, bs * 0.25f);
+                }
+            }
+            g.setGradientFill (ColourGradient (Colours::transparentBlack, cx, cy, Colours::black.withAlpha (0.65f), cx + r, cy, true));
+            g.fillEllipse (cx - r, cy - r, r * 2, r * 2);
             g.setColour (Colours::white.withAlpha (0.6f));
             for (int i = 0; i < 3; ++i)   // destellos
                 g.fillEllipse (cx + std::sin (t * 0.7f + i * 2.1f) * r * 0.6f, jmax (level + 6.0f, cy + r * 0.3f * i) , 2.0f, 2.0f);
@@ -429,15 +371,47 @@ struct Liquid : LookAndFeel_V4
 
     void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool over, bool down) override
     {
-        const auto box = b.getLocalBounds().toFloat().reduced (2.0f);
+        const auto box = b.getLocalBounds().toFloat().reduced (3.0f, 4.0f);
         const bool lit = b.getToggleState() || down;
-        g.setGradientFill (ColourGradient (lit ? neon : Colour (0xff1c0626), 0, box.getY(),
-                                           lit ? deep : Colour (over ? 0xff4a0a5e : 0xff2a0736), 0, box.getBottom(), false));
-        g.fillRoundedRectangle (box, 9.0f);
-        g.setColour (neon.withAlpha (b.isEnabled() ? 0.9f : 0.3f));
-        g.drawRoundedRectangle (box, 9.0f, lit ? 2.5f : 1.2f);
-        g.setColour (Colours::white.withAlpha (0.12f));
-        g.fillRoundedRectangle (box.reduced (8.0f, 4.0f).withHeight (box.getHeight() * 0.25f), 4.0f);
+        const float t = (float) std::fmod (Time::getMillisecondCounterHiRes() * 0.001, 1000.0) + b.getX() * 0.021f;
+        const float alpha = b.isEnabled() ? 1.0f : 0.35f;
+        Path shape;
+        shape.addRoundedRectangle (box, 10.0f);
+
+        g.setColour (neon.withAlpha ((lit ? 0.3f : 0.12f) * alpha));
+        g.strokePath (shape, PathStrokeType (7.0f));
+        g.setGradientFill (ColourGradient (Colour (0xff3a0b4c), 0, box.getY(), Colour (0xff0d0212), 0, box.getBottom(), false));
+        g.fillPath (shape);
+        {
+            Graphics::ScopedSaveState state (g);
+            g.reduceClipRegion (shape);
+            for (int layer = 0; layer < 2; ++layer)
+            {
+                const float level = box.getY() + box.getHeight() * ((lit ? 0.18f : over ? 0.45f : 0.62f) + layer * 0.14f);
+                Path wave;
+                wave.startNewSubPath (box.getX(), box.getBottom());
+                for (float x = box.getX(); x <= box.getRight() + 4.0f; x += 4.0f)
+                    wave.lineTo (x, level + 3.5f * std::sin (x * 0.06f + t * (layer == 0 ? 2.2f : -3.0f)));
+                wave.lineTo (box.getRight(), box.getBottom());
+                wave.closeSubPath();
+                g.setGradientFill (ColourGradient (neon.withAlpha ((lit ? 0.9f : 0.55f) * alpha), 0, level,
+                                                   deep.withAlpha (0.8f * alpha), 0, box.getBottom(), false));
+                g.fillPath (wave);
+            }
+            for (int i = 0; i < 10; ++i)   // particulas
+            {
+                const float ph = std::fmod (t * (0.2f + 0.05f * (i % 3)) + i * 0.173f, 1.0f);
+                const float size = 1.5f + (i % 3);
+                g.setColour (Colours::white.withAlpha ((1.0f - ph) * 0.8f * alpha));
+                g.fillEllipse (box.getX() + std::fmod (i * 0.618f, 1.0f) * box.getWidth() + std::sin (t + i) * 4.0f,
+                               box.getBottom() - ph * box.getHeight(), size, size);
+            }
+        }
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.28f * alpha), 0, box.getY(),
+                                           Colours::transparentWhite, 0, box.getCentreY(), false));
+        g.fillRoundedRectangle (box.reduced (5.0f, 3.0f).withHeight (box.getHeight() * 0.38f), 7.0f);
+        g.setColour (neon.withAlpha ((lit ? 1.0f : 0.75f) * alpha));
+        g.strokePath (shape, PathStrokeType (lit ? 2.5f : 1.3f));
     }
 };
 
@@ -459,10 +433,6 @@ struct Editor : AudioProcessorEditor, Timer
     TextButton tabStutter { "STUTTER" };
     Slider stKnobs[6];
     Label stNames[6];
-    TextButton tabDemon { "DEMON" };
-    Slider dmKnobs[5];
-    Label dmNames[5];
-    ToggleButton stPing { "Ping-pong" };
     int mode = 0;
     Slider stopKnobs[3];
     Label stopNames[3];
@@ -543,28 +513,11 @@ struct Editor : AudioProcessorEditor, Timer
             addChildComponent (k);
             addChildComponent (stNames[i]);
         }
-        const char* dmText[] = { "Pitch", "Saturacion", "Brillo Hz", "Mezcla", "Salida dB" };
-        const double dmCfg[5][4] = { {-24,-3,1,-7}, {0,1,0.01,0.15}, {1000,16000,10,9000}, {0,1,0.01,0.65}, {-24,6,0.1,0} };
-        for (int i = 0; i < 5; ++i)
-        {
-            auto& k = dmKnobs[i];
-            k.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
-            k.setTextBoxStyle (Slider::TextBoxBelow, false, 70, 18);
-            k.setRange (dmCfg[i][0], dmCfg[i][1], dmCfg[i][2]);
-            k.setValue (dmCfg[i][3]);
-            k.setColour (Slider::rotarySliderFillColourId, Colour (0xffd4149c));
-            k.setColour (Slider::thumbColourId, Colours::white);
-            k.onDragEnd = [this] { update(); };   // recalcula al soltar
-            dmNames[i].setText (dmText[i], dontSendNotification);
-            dmNames[i].setJustificationType (Justification::centred);
-            addChildComponent (k);
-            addChildComponent (dmNames[i]);
-        }
         useNotes (knobs[0], { 1, 2, 4, 8 }, 2);
         useNotes (stopKnobs[0], { 0.5, 1, 2, 4 }, 1);
         useNotes (throwKnobs[0], { 0.25, 0.5, 0.75, 1, 2 }, 0.75);
         useNotes (stKnobs[0], { 0.125, 0.25, 0.5, 1 }, 0.25);
-        for (auto* b : { &tabReverse, &tabStop, &tabThrow, &tabStutter, &tabDemon })
+        for (auto* b : { &tabReverse, &tabStop, &tabThrow, &tabStutter })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff222222));
             b->setColour (TextButton::buttonOnColourId, Colour (0xffd4149c));
@@ -575,7 +528,6 @@ struct Editor : AudioProcessorEditor, Timer
         tabStop.onClick = [this] { setMode (1); };
         tabThrow.onClick = [this] { setMode (2); };
         tabStutter.onClick = [this] { setMode (3); };
-        tabDemon.onClick = [this] { setMode (4); };
         for (auto* b : { (TextButton*) &capture, &listen, (TextButton*) &drag })
         {
             b->setColour (TextButton::buttonColourId, Colour (0xff6d0f52));
@@ -601,7 +553,7 @@ struct Editor : AudioProcessorEditor, Timer
     {
         mode = m;
         proc.previewing = false;
-        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : m == 2 ? "throw" : m == 3 ? "stutter" : "demon";
+        proc.kind = m == 0 ? "reverse" : m == 1 ? "tapestop" : m == 2 ? "throw" : "stutter";
         tabReverse.setToggleState (m == 0, dontSendNotification);
         tabStop.setToggleState (m == 1, dontSendNotification);
         tabThrow.setToggleState (m == 2, dontSendNotification);
@@ -610,19 +562,13 @@ struct Editor : AudioProcessorEditor, Timer
         for (int i = 0; i < 4; ++i) { throwKnobs[i].setVisible (m == 2); throwNames[i].setVisible (m == 2); }
         pingPong.setVisible (m == 2);
         stPing.setVisible (m == 3);
-        tabDemon.setToggleState (m == 4, dontSendNotification);
-        for (int i = 0; i < 5; ++i) { dmKnobs[i].setVisible (m == 4); dmNames[i].setVisible (m == 4); }
-        tabStutter.setToggleState (m == 3, dontSendNotification);
-        for (int i = 0; i < 6; ++i) { stKnobs[i].setVisible (m == 3); stNames[i].setVisible (m == 3); }
         update();
     }
 
     void update()
     {
         if (proc.capturing) return;
-        const bool ok = mode == 4 ? proc.renderDemon (dmKnobs[0].getValue(), (float) dmKnobs[1].getValue(), (float) dmKnobs[2].getValue(),
-                                                      (float) dmKnobs[3].getValue(), (float) dmKnobs[4].getValue())
-                      : mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
+        const bool ok = mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
                                                         (float) stKnobs[3].getValue(), (float) stKnobs[4].getValue(), (float) stKnobs[5].getValue(), stPing.getToggleState())
                       : mode == 2 ? proc.renderThrow (throwKnobs[0].getValue(), (int) throwKnobs[1].getValue(), (float) throwKnobs[2].getValue(),
                                                       pingPong.getToggleState(), (float) throwKnobs[3].getValue())
@@ -638,13 +584,14 @@ struct Editor : AudioProcessorEditor, Timer
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
         status = proc.capturing ? String ("Capturando " + secs + " s")
-               : drag.isEnabled() ? String (mode == 4 ? "Listo: el clip reemplaza la palabra, desde donde empieza"
-                                        : mode == 3 ? "Listo: el clip termina donde empieza la palabra"
+               : drag.isEnabled() ? String (mode == 3 ? "Listo: el clip termina donde empieza la palabra"
                                         : mode == 2 ? "Listo: el clip empieza donde empieza la palabra"
                                         : mode == 1 ? "Listo: el clip reemplaza el final de la frase"
                                                  : "Listo: el clip debe terminar donde empieza la voz")
                                   : "Pulsa CAPTURAR y reproduce la frase";
         repaint (0, 270, getWidth(), 28);
+        for (auto* child : getChildren())
+            if (auto* btn = dynamic_cast<TextButton*> (child)) btn->repaint();
         for (auto* child : getChildren())
             if (auto* k = dynamic_cast<Slider*> (child); k != nullptr && k->isVisible())
             {
@@ -669,8 +616,8 @@ struct Editor : AudioProcessorEditor, Timer
 
     void resized() override
     {
-        Button* tabs[] = { &tabReverse, &tabStop, &tabThrow, &tabStutter, &tabDemon };
-        for (int i = 0; i < 5; ++i) tabs[i]->setBounds (20 + i * 145, 302, 140, 42);
+        Button* tabs[] = { &tabReverse, &tabStop, &tabThrow, &tabStutter };
+        for (int i = 0; i < 4; ++i) tabs[i]->setBounds (20 + i * 182, 302, 174, 42);
         capture.setBounds (20, 355, 225, 48);
         listen.setBounds (265, 355, 225, 48);
         drag.setBounds (510, 355, 230, 48);
@@ -687,7 +634,6 @@ struct Editor : AudioProcessorEditor, Timer
         row (stopKnobs, stopNames, 3);
         row (throwKnobs, throwNames, 4);
         row (stKnobs, stNames, 6);
-        row (dmKnobs, dmNames, 5);
         pingPong.setBounds (330, 614, 110, 24);
         stPing.setBounds (330, 614, 110, 24);
     }
