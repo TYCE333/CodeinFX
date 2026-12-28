@@ -12,6 +12,9 @@ struct Processor : AudioProcessor
     double sr = 44100.0;
     int playPos = 0;
     String kind = "reverse";
+    ValueTree state { "CodeinFX" };
+    CriticalSection stateLock;
+    std::atomic<int> stateVersion { 0 };
 
     Processor() : AudioProcessor (BusesProperties().withInput ("In", AudioChannelSet::stereo())
                                                    .withOutput ("Out", AudioChannelSet::stereo())) {}
@@ -244,8 +247,20 @@ struct Processor : AudioProcessor
     void setCurrentProgram (int) override {}
     const String getProgramName (int) override { return {}; }
     void changeProgramName (int, const String&) override {}
-    void getStateInformation (MemoryBlock&) override {}
-    void setStateInformation (const void*, int) override {}
+    void getStateInformation (MemoryBlock& data) override
+    {
+        const ScopedLock sl (stateLock);
+        if (auto xml = state.createXml()) copyXmlToBinary (*xml, data);
+    }
+    void setStateInformation (const void* data, int bytes) override
+    {
+        if (auto xml = getXmlFromBinary (data, bytes))
+        {
+            const ScopedLock sl (stateLock);
+            state = ValueTree::fromXml (*xml);
+            ++stateVersion;
+        }
+    }
 };
 
 struct DragButton : TextButton
@@ -272,9 +287,27 @@ static String noteName (double beats)
     return String (num) + "/" + String (den);
 }
 
-// La perilla solo se detiene en las figuras de la lista
-static void useNotes (Slider& k, std::vector<double> v, double start)
+struct Knob : Slider
 {
+    std::vector<double> notes;
+    float turn = 0.0f;
+    void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override
+    {
+        if (notes.empty()) { Slider::mouseWheelMove (e, w); return; }
+        turn += w.isReversed ? -w.deltaY : w.deltaY;
+        if (std::abs (turn) < 0.1f) return;
+        int i = 0;
+        while (i + 1 < (int) notes.size() && notes[(size_t) i] < getValue()) ++i;
+        i = jlimit (0, (int) notes.size() - 1, i + (turn > 0 ? 1 : -1));
+        turn = 0.0f;
+        setValue (notes[(size_t) i], sendNotificationSync);
+    }
+};
+
+// La perilla solo se detiene en las figuras de la lista
+static void useNotes (Knob& k, std::vector<double> v, double start)
+{
+    k.notes = v;
     const double top = (double) v.size() - 1.0;
     auto nearest = [v] (double x) { size_t b = 0; for (size_t i = 1; i < v.size(); ++i) if (std::abs (v[i] - x) < std::abs (v[b] - x)) b = i; return b; };
     NormalisableRange<double> range (v.front(), v.back(),
@@ -424,18 +457,18 @@ struct Editor : AudioProcessorEditor, Timer
     ~Editor() override { setLookAndFeel (nullptr); }
     TextButton capture { "CAPTURAR" }, listen { "ESCUCHAR" };
     DragButton drag;
-    Slider knobs[6];
+    Knob knobs[6];
     Label names[6];
     TextButton tabReverse { "REVERSE" }, tabStop { "TAPE STOP" }, tabThrow { "THROW" };
-    Slider throwKnobs[4];
+    Knob throwKnobs[4];
     Label throwNames[4];
     ToggleButton pingPong { "Ping-pong" };
     TextButton tabStutter { "STUTTER" };
-    Slider stKnobs[6];
+    Knob stKnobs[6];
     Label stNames[6];
     ToggleButton stPing { "Ping-pong" };
     int mode = 0;
-    Slider stopKnobs[3];
+    Knob stopKnobs[3];
     Label stopNames[3];
     String status = "Pulsa CAPTURAR y reproduce la frase";
 
@@ -546,7 +579,7 @@ struct Editor : AudioProcessorEditor, Timer
         drag.setEnabled (false);
         setLookAndFeel (&liquidLook);
         setSize (760, 700);
-        update();
+        load();
         startTimerHz (30);
     }
 
@@ -568,8 +601,45 @@ struct Editor : AudioProcessorEditor, Timer
         update();
     }
 
+    int seenVersion = 0;
+
+    std::vector<std::pair<String, Slider*>> allKnobs()
+    {
+        std::vector<std::pair<String, Slider*>> v;
+        for (int i = 0; i < 6; ++i) v.push_back ({ "rev" + String (i), &knobs[i] });
+        for (int i = 0; i < 3; ++i) v.push_back ({ "stop" + String (i), &stopKnobs[i] });
+        for (int i = 0; i < 4; ++i) v.push_back ({ "throw" + String (i), &throwKnobs[i] });
+        for (int i = 0; i < 6; ++i) v.push_back ({ "st" + String (i), &stKnobs[i] });
+        return v;
+    }
+
+    void save()
+    {
+        const ScopedLock sl (proc.stateLock);
+        for (auto& k : allKnobs()) proc.state.setProperty (k.first, k.second->getValue(), nullptr);
+        proc.state.setProperty ("throwPing", pingPong.getToggleState(), nullptr);
+        proc.state.setProperty ("stPing", stPing.getToggleState(), nullptr);
+        proc.state.setProperty ("mode", mode, nullptr);
+    }
+
+    void load()
+    {
+        int m = 0;
+        {
+            const ScopedLock sl (proc.stateLock);
+            seenVersion = proc.stateVersion;
+            for (auto& k : allKnobs())
+                k.second->setValue (proc.state.getProperty (k.first, k.second->getValue()), dontSendNotification);
+            pingPong.setToggleState (proc.state.getProperty ("throwPing", true), dontSendNotification);
+            stPing.setToggleState (proc.state.getProperty ("stPing", false), dontSendNotification);
+            m = jlimit (0, 3, (int) proc.state.getProperty ("mode", 0));
+        }
+        setMode (m);
+    }
+
     void update()
     {
+        save();
         if (proc.capturing) return;
         const bool ok = mode == 3 ? proc.renderStutter (stKnobs[0].getValue(), (int) stKnobs[1].getValue(), (float) stKnobs[2].getValue(),
                                                         (float) stKnobs[3].getValue(), (float) stKnobs[4].getValue(), (float) stKnobs[5].getValue(), stPing.getToggleState())
@@ -584,6 +654,7 @@ struct Editor : AudioProcessorEditor, Timer
 
     void timerCallback() override
     {
+        if (seenVersion != proc.stateVersion) load();
         capture.setButtonText (proc.capturing ? "DETENER" : "CAPTURAR");
         const String secs (proc.length / proc.sr, 1);
         status = proc.capturing ? String ("Capturando " + secs + " s")
