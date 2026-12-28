@@ -563,6 +563,8 @@ struct Editor : AudioProcessorEditor, Timer
         for (int i = 0; i < 4; ++i) { throwKnobs[i].setVisible (m == 2); throwNames[i].setVisible (m == 2); }
         pingPong.setVisible (m == 2);
         stPing.setVisible (m == 3);
+        tabStutter.setToggleState (m == 3, dontSendNotification);
+        for (int i = 0; i < 6; ++i) { stKnobs[i].setVisible (m == 3); stNames[i].setVisible (m == 3); }
         update();
     }
 
